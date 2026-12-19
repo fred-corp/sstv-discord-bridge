@@ -59,8 +59,14 @@ Discord reactions on TX messages: ⏳ queued, ✅ transmitted, ❌ skipped
    copy the bot token.
 2. Invite the bot to your server with these permissions: **View Channels**,
    **Send Messages**, **Attach Files**, **Add Reactions**, **Read Message
-   History**. No privileged intents are needed (the bot only reads image
-   attachments, never message content).
+   History**.
+3. In the Developer Portal, open **Bot → Privileged Gateway Intents** and
+   enable **Message Content Intent**, then save. This is required: Discord
+   gates the `attachments` field of gateway messages behind this intent, so
+   without it image uploads arrive at the bot with **zero attachments** (the
+   message itself still arrives). For a bot in a small server no review is
+   needed — just toggle it on. The code also requests the intent
+   (`intents.message_content = True`); both sides must be enabled.
 3. Create two text channels. Discord forces lowercase hyphenated names, so name
    them **`sstv-tx`** and **`sstv-rx`** (the bot matches names
    case-insensitively and treats spaces/underscores as hyphens), or set
@@ -134,6 +140,11 @@ tells you exactly where the request stops:
   one you posted in; set `TX_CHANNEL_ID`/`RX_CHANNEL_ID`.
 - `TX channel message ... but no images` — the attachment was not recognized as
   an image (upload the file directly, not a link).
+- `message in #sstv-tx ... 0 attachment(s)` even though you uploaded an image —
+  the **Message Content intent** is not enabled (Developer Portal → Bot →
+  Privileged Gateway Intents, plus `intents.message_content = True` in code;
+  see *Discord setup*). `0 attachment(s), 1 embed(s)` instead means you pasted
+  an image link rather than uploading the file.
 - `TX request queued: ...` followed by `TX started: ...` — the request reached
   the radio worker. `TX request rejected (radio RECEIVING, ...)` means the
   squelch was open (see *Tuning the squelch*); try `SQUELCH_THRESHOLD=999`

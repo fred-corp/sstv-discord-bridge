@@ -64,7 +64,9 @@ def resolve_channels(client: discord.Client, cfg: Config):
 
 class BridgeBot(discord.Client):
     def __init__(self, cfg: Config, worker: RadioWorker):
-        super().__init__(intents=discord.Intents.default())
+        intents = discord.Intents.default()
+        intents.message_content = True
+        super().__init__(intents=intents)
         self.cfg = cfg
         self.worker = worker
         self.tx_channel = None
@@ -97,11 +99,12 @@ class BridgeBot(discord.Client):
         in_tx_channel = self.tx_channel is not None and message.channel.id == self.tx_channel.id
         if message.attachments or in_tx_channel:
             log.debug(
-                "message in #%s (id=%s) from %s: %d attachment(s)%s",
+                "message in #%s (id=%s) from %s: %d attachment(s), %d embed(s)%s",
                 getattr(message.channel, "name", message.channel.id),
                 message.channel.id,
                 message.author,
                 len(message.attachments),
+                len(message.embeds),
                 "" if in_tx_channel else " (not the TX channel)",
             )
         if not in_tx_channel:
