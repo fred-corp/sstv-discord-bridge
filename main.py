@@ -63,7 +63,7 @@ def main(argv=None) -> int:
     bot = BridgeBot(cfg, worker)
     worker.start()
     try:
-        bot.run(cfg.discord_token)
+        bot.run(cfg.discord_token, log_handler=None)
     finally:
         worker.stop()
         worker.join(timeout=5)
