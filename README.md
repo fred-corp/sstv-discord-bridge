@@ -156,6 +156,11 @@ tells you exactly where the request stops:
   squelch was open (see *Tuning the squelch*); try `SQUELCH_THRESHOLD=999`
   temporarily to force the radio idle and isolate the TX path.
 - `Ignoring exception in on_message` — a Discord API/permissions error.
+- **Image decoded (`decoded image: ...` in the log) but nothing posted to
+  `#sstv-rx`** — the bot may lack permissions *in that channel*: it needs
+  **View Channel**, **Send Messages**, **Attach Files** (required to upload the
+  PNG) and **Read Message History**. Check channel-specific overrides too. The
+  log now shows `posting received image to #...` and any send error explicitly.
 
 Other common issues:
 - **`hackrf_transfer not found`** — install the HackRF tools; verify with

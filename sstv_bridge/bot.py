@@ -164,15 +164,20 @@ class BridgeBot(discord.Client):
 
     def _on_worker_event(self, event: dict):
         loop = getattr(self, "loop", None)
-        if loop is None:
+        if loop is None or not loop.is_running():
             log.warning(
-                "dropping worker event %s: event loop not running yet", event.get("type")
+                "dropping worker event %s: event loop not running", event.get("type")
             )
             return
-        try:
-            asyncio.run_coroutine_threadsafe(self._handle_event(event), loop)
-        except Exception:
-            log.exception("could not dispatch worker event")
+        future = asyncio.run_coroutine_threadsafe(self._handle_event(event), loop)
+
+        def _log_failure(fut):
+            try:
+                fut.result()
+            except Exception:
+                log.exception("handling worker event %s failed", event.get("type"))
+
+        future.add_done_callback(_log_failure)
 
     async def _handle_event(self, event: dict):
         etype = event.get("type")
@@ -183,6 +188,7 @@ class BridgeBot(discord.Client):
 
     async def _post_rx_image(self, event: dict):
         if self.rx_channel is None:
+            log.error("cannot post received image: RX channel not resolved")
             return
         labels = [event.get("mode", "unknown")]
         if not event.get("complete", True):
@@ -190,10 +196,16 @@ class BridgeBot(discord.Client):
         if event.get("guessed", False):
             labels.append("mode guessed, VIS header not detected")
         content = f"\U0001f4e5 SSTV image received ({', '.join(labels)})"
-        await self.rx_channel.send(
-            content=content,
-            file=discord.File(io.BytesIO(event["png"]), filename="sstv-rx.png"),
-        )
+        log.info("posting received image to #%s (%s)", self.rx_channel.name, ", ".join(labels))
+        try:
+            await self.rx_channel.send(
+                content=content,
+                file=discord.File(io.BytesIO(event["png"]), filename="sstv-rx.png"),
+            )
+        except Exception as exc:
+            log.error(
+                "could not post received image to #%s: %s", self.rx_channel.name, exc
+            )
 
     async def _handle_tx_result(self, event: dict):
         meta = event.get("meta") or {}
