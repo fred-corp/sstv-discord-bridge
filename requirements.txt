@@ -1,0 +1,6 @@
+discord.py>=2.3,<3
+numpy>=1.26
+scipy>=1.11
+Pillow>=10
+sstv>=0.2
+python-dotenv>=1.0

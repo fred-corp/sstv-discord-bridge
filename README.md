@@ -1,0 +1,161 @@
+# SSTV Discord Bridge (HackRF)
+
+A Discord bot that bridges two text channels to a HackRF one, transmitting and
+receiving SSTV (slow-scan television) images over the air:
+
+- **`SSTV TX`** — anyone posts an image; the bot converts it to SSTV
+  (Scottie 2 by default) and the HackRF transmits it, but only when the
+  receiver is not already receiving something.
+- **`SSTV RX`** — while not transmitting, the HackRF listens; decoded SSTV
+  images are posted back to this channel.
+
+The HackRF is half-duplex, so a single radio worker thread owns the device and
+runs a `LISTENING / RECEIVING / TRANSMITTING` state machine that arbitrates
+between the two channels.
+
+> **Radio legality:** transmitting requires an amateur radio license valid in
+> your jurisdiction. Only transmit on frequencies your license and the local
+> band plan allow (e.g. 144.500 MHz NFM on 2 m, or 14.230 MHz USB on 20 m —
+> check your region's plan). The HackRF produces harmonics and spurious
+> emissions: always use a suitable band-pass/low-pass filter, keep the TX gain
+> as low as practical, and test into a dummy load first.
+
+## How it works
+
+```
+Discord #SSTV TX ──image──▶ bot ──▶ TX queue ──▶ radio worker ──▶ hackrf_transfer -t -
+                                                  (state machine)
+Discord #SSTV RX ◀─PNG── bot ◀── rx_image event ◀── sstv.decode ◀── demod ◀── hackrf_transfer -r -
+```
+
+- **TX path:** image attachment → resized to the mode resolution → SSTV audio
+  (`sstv` package, Scottie 2 = 320x256, ~73 s) → NFM/USB/LSB modulator
+  (numpy/scipy) → raw int8 IQ streamed to `hackrf_transfer -t -`.
+- **RX path:** `hackrf_transfer -r -` raw int8 IQ → streaming decimation to the
+  audio rate → FM discriminator or FFT sideband selection → band-pass to the
+  SSTV tone range → squelch gate (RMS in the 1000-2500 Hz SSTV band, with
+  attack/hang debounce and a pre-buffer so the VIS header is never clipped) →
+  `sstv.decode()` (automatic VIS mode detection) → PNG posted to Discord.
+- **Mutual exclusion:** TX requests are rejected while `RECEIVING` (squelch open
+  or decoding); while `TRANSMITTING` no reception happens, so received images
+  can only be posted when not transmitting. Images posted during a transmission
+  are queued and sent afterwards (re-checked against the squelch first).
+
+Discord reactions on TX messages: ⏳ queued, ✅ transmitted, ❌ skipped
+(receiver busy), ⚠️ failed.
+
+## Requirements
+
+- HackRF One (or compatible) + the HackRF tools providing `hackrf_transfer`
+  (e.g. `sudo apt install hackrf` on Debian/Ubuntu)
+- Python 3.10+
+- A Discord bot token
+- Antenna(s) suitable for your chosen band, plus filtering (see warning above)
+
+## Discord setup
+
+1. Create an application + bot in the
+   [Discord Developer Portal](https://discord.com/developers/applications) and
+   copy the bot token.
+2. Invite the bot to your server with these permissions: **View Channels**,
+   **Send Messages**, **Attach Files**, **Add Reactions**, **Read Message
+   History**. No privileged intents are needed (the bot only reads image
+   attachments, never message content).
+3. Create two text channels. Discord forces lowercase hyphenated names, so name
+   them **`sstv-tx`** and **`sstv-rx`** (the bot matches names
+   case-insensitively and treats spaces/underscores as hyphens), or set
+   `TX_CHANNEL_ID` / `RX_CHANNEL_ID` in `.env` to the exact channel IDs
+   (recommended).
+
+## Installation
+
+```sh
+git clone https://github.com/fred-corp/sstv-discord-bridge.git
+cd sstv-discord-bridge
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+$EDITOR .env   # set DISCORD_TOKEN and your frequency/modulation
+```
+
+## Configuration
+
+All settings are environment variables (loaded from `.env`). See
+`.env.example` for the full annotated list. The important ones:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DISCORD_TOKEN` | — | Bot token (required) |
+| `TX_CHANNEL_ID` / `RX_CHANNEL_ID` | — | Channel IDs (overrides name matching) |
+| `TX_CHANNEL_NAME` / `RX_CHANNEL_NAME` | `SSTV TX` / `SSTV RX` | Channel names to match |
+| `HACKRF_FREQUENCY_HZ` | `144500000` | Center frequency in Hz |
+| `MODULATION` | `nfm` | `nfm`, `usb` or `lsb` |
+| `HACKRF_SAMPLE_RATE` | `2822400` | IQ rate, 2-20 MHz, multiple of `AUDIO_SAMPLE_RATE` |
+| `AUDIO_SAMPLE_RATE` | `44100` | SSTV audio rate |
+| `HACKRF_TX_GAIN_DB` | `20` | TX VGA gain 0-47 dB (start low!) |
+| `HACKRF_RX_LNA_DB` / `HACKRF_RX_VGA_DB` | `16` / `20` | RX gains |
+| `FM_DEVIATION_HZ` | `5000` | NFM deviation used for modulation/demod normalization |
+| `SSTV_MODE` | `SCOTTIE_2` | Any mode from the `sstv` package (`SCOTTIE_1/2/DX`, `MARTIN_1/2`, `ROBOT_36/72`, `PD_*`, ...) |
+| `SQUELCH_THRESHOLD` | `0.05` | RMS threshold in the 1000-2500 Hz band that opens the squelch |
+| `MIN_CAPTURE_S` / `MAX_CAPTURE_S` | `3` / `150` | Capture length bounds before decoding |
+
+## Running
+
+```sh
+python main.py                 # start the bridge
+python main.py --log-level DEBUG
+python main.py --self-test     # hardware-free loopback test, no radio/Discord needed
+```
+
+`--self-test` runs the full chain (image → SSTV → modulate → int8 IQ → demod →
+decode) for NFM, USB and LSB at your configured sample rates and prints the
+decoded image error plus the observed squelch RMS range — handy for picking
+`SQUELCH_THRESHOLD` before going on air.
+
+## Tuning the squelch
+
+The squelch opens when the RMS of the demodulated audio in the 1000-2500 Hz
+SSTV band exceeds `SQUELCH_THRESHOLD`. Run with `--log-level DEBUG` to see the
+per-chunk RMS values, then set the threshold between the noise floor and the
+signal level (the self-test prints both). If the threshold is too low you will
+get false captures (logged as "no SSTV image found in capture"); too high and
+real transmissions are missed and TX requests are never blocked.
+
+## Troubleshooting
+
+- **`hackrf_transfer not found`** — install the HackRF tools; verify with
+  `hackrf_info`.
+- **RX error / `hackrf_transfer RX stopped`** — usually no antenna, wrong
+  gains, or another program holding the device. The worker retries automatically.
+- **Channel not found** — Discord channel names are lowercase with hyphens;
+  use `TX_CHANNEL_ID`/`RX_CHANNEL_ID` to be exact.
+- **TX failed** — the bot replies with the `hackrf_transfer` error output.
+- **Decoded images look wrong** — check `MODULATION` matches what stations
+  around you use (NFM on VHF/UHF, USB/LSB on HF) and that `HACKRF_FREQUENCY_HZ`
+  is the dial frequency (for SSB, the suppressed-carrier frequency).
+
+## Project layout
+
+```
+main.py                 entry point (--self-test, --log-level)
+sstv_bridge/
+  config.py             env-based configuration + validation
+  dsp.py                int8 IQ conversion, streaming resampler, NFM/SSB mod/demod, squelch
+  radio.py              HackRF driver (hackrf_transfer subprocess, RX/TX streaming)
+  codec.py              SSTV encode/decode wrappers (sstv package)
+  worker.py             radio worker thread + LISTENING/RECEIVING/TRANSMITTING state machine
+  bot.py                discord.py bot (TX channel watcher, RX poster, reactions)
+  selftest.py           hardware-free loopback used by --self-test and the tests
+tests/                  pytest suite (DSP, codec, full loopback, worker state machine)
+```
+
+## Testing
+
+```sh
+pip install -r requirements-dev.txt
+python -m pytest tests/ -q
+```
+
+The suite includes a full simulated over-the-air loopback for every modulation
+(image → Scottie 2 → modulate → int8 IQ → demod → decode → compare) and worker
+state-machine tests against a fake radio — no HackRF required.

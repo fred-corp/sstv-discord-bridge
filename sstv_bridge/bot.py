@@ -1,0 +1,170 @@
+"""Discord bot side of the bridge.
+
+Watches the TX channel for image attachments and queues them on the radio
+worker; posts decoded SSTV images to the RX channel. Worker events are
+marshalled from the worker thread onto the asyncio loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import os
+
+import discord
+from PIL import Image
+
+from .config import Config
+from .worker import RadioWorker
+
+log = logging.getLogger(__name__)
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+
+
+def normalize_channel_name(name: str) -> str:
+    return name.strip().lower().replace(" ", "-").replace("_", "-")
+
+
+def is_image_attachment(att: discord.Attachment) -> bool:
+    content_type = (att.content_type or "").lower()
+    if content_type.startswith("image/"):
+        return True
+    return os.path.splitext(att.filename)[1].lower() in IMAGE_EXTENSIONS
+
+
+def resolve_channels(client: discord.Client, cfg: Config):
+    """Return (tx_channel, rx_channel); raise RuntimeError with guidance if missing."""
+
+    def find(channel_id, name):
+        if channel_id:
+            ch = client.get_channel(channel_id)
+            if ch is None:
+                raise RuntimeError(
+                    f"channel ID {channel_id} not found - is the bot a member of the server?"
+                )
+            return ch
+        want = normalize_channel_name(name)
+        for guild in client.guilds:
+            if cfg.guild_id is not None and guild.id != cfg.guild_id:
+                continue
+            for ch in guild.text_channels:
+                if normalize_channel_name(ch.name) == want:
+                    return ch
+        raise RuntimeError(
+            f"text channel {name!r} not found - create it (Discord names are lowercase, "
+            f"e.g. '#{want}') or set the channel ID environment variable"
+        )
+
+    return find(cfg.tx_channel_id, cfg.tx_channel_name), find(
+        cfg.rx_channel_id, cfg.rx_channel_name
+    )
+
+
+class BridgeBot(discord.Client):
+    def __init__(self, cfg: Config, worker: RadioWorker):
+        super().__init__(intents=discord.Intents.default())
+        self.cfg = cfg
+        self.worker = worker
+        self.tx_channel = None
+        self.rx_channel = None
+        worker.on_event = self._on_worker_event
+
+    async def on_ready(self):
+        try:
+            self.tx_channel, self.rx_channel = resolve_channels(self, self.cfg)
+        except RuntimeError as exc:
+            log.error("%s", exc)
+            await self.close()
+            return
+        log.info(
+            "watching #%s (TX requests) and #%s (received images)",
+            self.tx_channel.name,
+            self.rx_channel.name,
+        )
+        log.info("bridge ready, logged in as %s", self.user)
+
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or self.tx_channel is None:
+            return
+        if message.channel.id != self.tx_channel.id:
+            return
+        attachments = [a for a in message.attachments if is_image_attachment(a)]
+        for att in attachments:
+            await self._handle_tx_attachment(message, att)
+
+    async def _handle_tx_attachment(self, message: discord.Message, att: discord.Attachment):
+        try:
+            data = await att.read()
+            img = Image.open(io.BytesIO(data))
+            img.load()
+        except Exception as exc:
+            log.warning("could not read attachment %s: %s", att.filename, exc)
+            await message.add_reaction("\u26a0\ufe0f")
+            return
+        label = f"{message.author.display_name}: {att.filename}"
+        meta = {"channel_id": message.channel.id, "message_id": message.id}
+        accepted = self.worker.request_tx(img, label=label, meta=meta)
+        if not accepted:
+            await message.add_reaction("\u274c")
+            await message.reply(
+                "receiver is busy receiving - try again in a moment.",
+                mention_author=False,
+            )
+            return
+        await message.add_reaction("\u23f3")
+
+    def _on_worker_event(self, event: dict):
+        try:
+            asyncio.run_coroutine_threadsafe(self._handle_event(event), self.loop)
+        except Exception:
+            log.exception("could not dispatch worker event")
+
+    async def _handle_event(self, event: dict):
+        etype = event.get("type")
+        if etype == "rx_image":
+            await self._post_rx_image(event)
+        elif etype == "tx_result":
+            await self._handle_tx_result(event)
+
+    async def _post_rx_image(self, event: dict):
+        if self.rx_channel is None:
+            return
+        mode = event.get("mode", "unknown")
+        complete = event.get("complete", True)
+        content = f"\U0001f4e5 SSTV image received ({mode}{'' if complete else ', partial'})"
+        await self.rx_channel.send(
+            content=content,
+            file=discord.File(io.BytesIO(event["png"]), filename="sstv-rx.png"),
+        )
+
+    async def _handle_tx_result(self, event: dict):
+        meta = event.get("meta") or {}
+        channel_id = meta.get("channel_id")
+        if not channel_id:
+            return
+        ch = self.get_channel(channel_id)
+        if ch is None:
+            return
+        try:
+            msg = await ch.fetch_message(meta["message_id"])
+        except Exception:
+            return
+        try:
+            await msg.remove_reaction("\u23f3", self.user)
+        except Exception:
+            pass
+        status = event.get("status")
+        if status == "ok":
+            await msg.add_reaction("\u2705")
+        elif status == "busy":
+            await msg.add_reaction("\u274c")
+            await msg.reply(
+                "skipped: the receiver became busy before transmission.",
+                mention_author=False,
+            )
+        else:
+            await msg.add_reaction("\u26a0\ufe0f")
+            error = (event.get("error") or "unknown error")[:1500]
+            await msg.reply(f"transmission failed: {error}", mention_author=False)
