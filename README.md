@@ -123,6 +123,24 @@ real transmissions are missed and TX requests are never blocked.
 
 ## Troubleshooting
 
+Run with `python main.py --log-level DEBUG` and post a test image. The log
+tells you exactly where the request stops:
+
+- `message in #<name> (id=...) from <user>: N attachment(s)` — the bot saw your
+  message. If this line never appears, the bot cannot see the channel/message
+  (permissions, wrong server, or you posted inside a thread). If the id differs
+  from your channel, set `TX_CHANNEL_ID` explicitly.
+- `... (not the TX channel)` — the bot resolved a different channel than the
+  one you posted in; set `TX_CHANNEL_ID`/`RX_CHANNEL_ID`.
+- `TX channel message ... but no images` — the attachment was not recognized as
+  an image (upload the file directly, not a link).
+- `TX request queued: ...` followed by `TX started: ...` — the request reached
+  the radio worker. `TX request rejected (radio RECEIVING, ...)` means the
+  squelch was open (see *Tuning the squelch*); try `SQUELCH_THRESHOLD=999`
+  temporarily to force the radio idle and isolate the TX path.
+- `Ignoring exception in on_message` — a Discord API/permissions error.
+
+Other common issues:
 - **`hackrf_transfer not found`** — install the HackRF tools; verify with
   `hackrf_info`.
 - **RX error / `hackrf_transfer RX stopped`** — usually no antenna, wrong

@@ -72,8 +72,14 @@ class RadioWorker(threading.Thread):
         """Queue an image for transmission. Returns False if currently receiving."""
         with self._lock:
             if self._state == RadioState.RECEIVING:
+                log.info(
+                    "TX request rejected (radio RECEIVING, squelch_open=%s): %s",
+                    self._squelch_open,
+                    label,
+                )
                 return False
             self._tx_queue.put(TxRequest(image=image, label=label, meta=meta or {}))
+            log.info("TX request queued: %s", label)
             return True
 
     def stop(self):
