@@ -48,14 +48,25 @@ def events_of_type(events, lock, etype):
         return [e for e in events if e.get("type") == etype]
 
 
-def test_tx_rejected_while_receiving(rig):
+def test_tx_queued_while_receiving_and_sent_when_free(rig):
     cfg, radio, worker, events, lock = rig
     radio.feed_silence(2)
     for chunk in modulated_chunks(cfg, tone_audio(cfg, seconds=30)):
         radio.feed(chunk)
     assert wait_for(lambda: worker.state == RadioState.RECEIVING, timeout=20)
     img = Image.new("RGB", (320, 256), (10, 20, 30))
-    assert worker.request_tx(img, label="test") is False
+    assert worker.request_tx(img, label="test") is True  # queued, not rejected
+    time.sleep(1.0)
+    assert radio.tx_log == []  # waits while the receiver is busy
+    radio.feed_silence(8)  # signal ends -> squelch closes -> queued image transmits
+    ok = wait_for(
+        lambda: any(
+            e.get("status") == "ok" for e in events_of_type(events, lock, "tx_result")
+        ),
+        timeout=180,
+    )
+    assert ok, "queued image was not transmitted after the receiver became free"
+    assert len(radio.tx_log) == 1
 
 
 def test_tx_when_listening_transmits_and_returns(make_cfg):
@@ -151,8 +162,8 @@ def test_tx_queued_while_transmitting(rig):
     assert len(radio.tx_log) == 2
 
 
-def test_tx_skipped_if_receiver_becomes_busy(make_cfg):
-    cfg = make_cfg(squelch_attack_chunks=1)
+def test_tx_queue_full_rejected(make_cfg):
+    cfg = make_cfg(tx_queue_max=1)
     radio = FakeRadio(chunk_bytes=2 * cfg.chunk_iq)
     events = []
     lock = threading.Lock()
@@ -166,17 +177,8 @@ def test_tx_skipped_if_receiver_becomes_busy(make_cfg):
     try:
         assert wait_for(lambda: radio.blocking.is_set(), timeout=10)
         img = Image.new("RGB", (320, 256), (1, 1, 1))
-        assert worker.request_tx(img, label="late") is True
-        for chunk in modulated_chunks(cfg, tone_audio(cfg, seconds=5)):
-            radio.feed(chunk)
-        ok = wait_for(
-            lambda: any(
-                e.get("status") == "busy" for e in events_of_type(events, lock, "tx_result")
-            ),
-            timeout=30,
-        )
-        assert ok, "expected a busy tx_result"
-        assert len(radio.tx_log) == 0
+        assert worker.request_tx(img, label="first") is True
+        assert worker.request_tx(img, label="second") is False  # queue full (max 1)
     finally:
         worker.stop()
         radio.stop()

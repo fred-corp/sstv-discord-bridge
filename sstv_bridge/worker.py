@@ -54,6 +54,7 @@ class RadioWorker(threading.Thread):
         self.radio = radio
         self.on_event = on_event or (lambda event: None)
         self._tx_queue: queue.Queue[TxRequest] = queue.Queue()
+        self._pending: TxRequest | None = None
         self._state = RadioState.LISTENING
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -80,17 +81,18 @@ class RadioWorker(threading.Thread):
                 log.info("radio state -> %s", state.value)
 
     def request_tx(self, image: Image.Image, label: str = "", meta: dict | None = None) -> bool:
-        """Queue an image for transmission. Returns False if currently receiving."""
+        """Queue an image for transmission. Returns False only when the queue is full.
+
+        Queued images wait while the receiver is busy and are transmitted in
+        FIFO order once it becomes free.
+        """
         with self._lock:
-            if self._state == RadioState.RECEIVING:
-                log.info(
-                    "TX request rejected (radio RECEIVING, squelch_open=%s): %s",
-                    self._squelch_open,
-                    label,
-                )
+            waiting = self._tx_queue.qsize() + (1 if self._pending is not None else 0)
+            if waiting >= self.cfg.tx_queue_max:
+                log.warning("TX queue full (%d waiting), rejecting: %s", waiting, label)
                 return False
             self._tx_queue.put(TxRequest(image=image, label=label, meta=meta or {}))
-            log.info("TX request queued: %s", label)
+            log.info("TX request queued (%d waiting): %s", waiting + 1, label)
             return True
 
     def stop(self):
@@ -103,19 +105,26 @@ class RadioWorker(threading.Thread):
         try:
             self.radio.start_rx()
             while not self._stop_event.is_set():
-                req = self._poll_tx()
+                with self._lock:
+                    req = self._pending
+                    if req is None:
+                        try:
+                            req = self._tx_queue.get_nowait()
+                        except queue.Empty:
+                            req = None
+                    if req is not None and (
+                        self._squelch_open or self._state == RadioState.RECEIVING
+                    ):
+                        if self._pending is None:
+                            self._pending = req
+                            log.info(
+                                "TX request waiting for receiver to become free: %s",
+                                req.label,
+                            )
+                        req = None
+                    elif req is not None:
+                        self._pending = None
                 if req is not None:
-                    if self._squelch_open:
-                        log.info("TX skipped, receiver busy: %s", req.label)
-                        self._emit(
-                            {
-                                "type": "tx_result",
-                                "meta": req.meta,
-                                "status": "busy",
-                                "label": req.label,
-                            }
-                        )
-                        continue
                     self._do_tx(req)
                     self._chain = RxChain(cfg)
                     self._reset_rx_state()
@@ -147,12 +156,6 @@ class RadioWorker(threading.Thread):
         finally:
             self.radio.stop()
             log.info("radio worker stopped")
-
-    def _poll_tx(self) -> TxRequest | None:
-        try:
-            return self._tx_queue.get_nowait()
-        except queue.Empty:
-            return None
 
     def _reset_rx_state(self):
         self._squelch_open = False

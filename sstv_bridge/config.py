@@ -64,6 +64,7 @@ class Config:
     min_capture_s: float = 3.0
     max_capture_s: float = 150.0
     chunk_s: float = 0.25
+    tx_queue_max: int = 10
     log_level: str = "INFO"
 
     decim: int = field(init=False)
@@ -107,6 +108,7 @@ class Config:
             min_capture_s=_float(env, "MIN_CAPTURE_S", 3.0),
             max_capture_s=_float(env, "MAX_CAPTURE_S", 150.0),
             chunk_s=_float(env, "CHUNK_S", 0.25),
+            tx_queue_max=_int(env, "TX_QUEUE_MAX", 10),
             log_level=env.get("LOG_LEVEL", "INFO").strip().upper(),
         )
 
@@ -144,6 +146,8 @@ class Config:
             errors.append("PREBUFFER_CHUNKS must be >= 1")
         if self.min_capture_s <= 0 or self.max_capture_s <= self.min_capture_s:
             errors.append("require 0 < MIN_CAPTURE_S < MAX_CAPTURE_S")
+        if self.tx_queue_max < 1:
+            errors.append("TX_QUEUE_MAX must be >= 1")
         try:
             get_mode(self.sstv_mode)
         except ValueError as exc:

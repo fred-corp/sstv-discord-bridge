@@ -40,13 +40,16 @@ Discord #SSTV RX ◀─PNG── bot ◀── rx_image event ◀── sstv.dec
   PD 50-290). If auto-detection finds no header, each mode is retried forced
   (fallback images are labeled "mode guessed" in Discord). `SSTV_MODE` only
   chooses what you **transmit**; `RX_MODE` can force a single receive mode.
-- **Mutual exclusion:** TX requests are rejected while `RECEIVING` (squelch open
-  or decoding); while `TRANSMITTING` no reception happens, so received images
-  can only be posted when not transmitting. Images posted during a transmission
-  are queued and sent afterwards (re-checked against the squelch first).
+- **Mutual exclusion & queueing:** images posted in the TX channel are always
+  **queued** (🕒 clock reaction, switching to ⏳ while transmitting) and
+  transmitted in FIFO order once the receiver
+  is free — while `RECEIVING` (squelch open or decoding) queued images wait;
+  while `TRANSMITTING` no reception happens, so received images can only be
+  posted when not transmitting. The queue is capped by `TX_QUEUE_MAX`
+  (default 10); when full, new posts get ❌.
 
-Discord reactions on TX messages: ⏳ queued, ✅ transmitted, ❌ skipped
-(receiver busy), ⚠️ failed.
+Discord reactions on TX messages: 🕒 queued/waiting, ⏳ transmitting,
+✅ done, ❌ queue full, ⚠️ failed.
 
 ## Requirements
 
@@ -108,6 +111,7 @@ All settings are environment variables (loaded from `.env`). See
 | `SSTV_MODE` | `SCOTTIE_2` | Mode used when **transmitting** (RX auto-detects) |
 | `RX_MODE` | `auto` | `auto` = VIS auto-detect + fallback through all 18 modes; or force one mode |
 | `SAVE_CAPTURES` / `CAPTURE_DIR` | `false` / `captures` | Save every received transmission as WAV for diagnostics |
+| `TX_QUEUE_MAX` | `10` | Max images waiting for transmission; beyond that, new posts get ❌ |
 | `SQUELCH_THRESHOLD` | `0.05` | RMS threshold in the 1000-2500 Hz band that opens the squelch |
 | `MIN_CAPTURE_S` / `MAX_CAPTURE_S` | `3` / `150` | Capture length bounds before decoding |
 
@@ -151,10 +155,11 @@ tells you exactly where the request stops:
   Privileged Gateway Intents, plus `intents.message_content = True` in code;
   see *Discord setup*). `0 attachment(s), 1 embed(s)` instead means you pasted
   an image link rather than uploading the file.
-- `TX request queued: ...` followed by `TX started: ...` — the request reached
-  the radio worker. `TX request rejected (radio RECEIVING, ...)` means the
-  squelch was open (see *Tuning the squelch*); try `SQUELCH_THRESHOLD=999`
-  temporarily to force the radio idle and isolate the TX path.
+- `TX request queued: ...` then `TX request waiting for receiver to become
+  free: ...` — the image is queued (🕒) and will transmit once the squelch
+  closes; if it waits forever, the squelch may be stuck open (see *Tuning the
+  squelch*). `TX started: ...` means transmission began. A ❌ reaction means
+  the queue is full (`TX_QUEUE_MAX`).
 - `Ignoring exception in on_message` — a Discord API/permissions error.
 - **Image decoded (`decoded image: ...` in the log) but nothing posted to
   `#sstv-rx`** — the bot may lack permissions *in that channel*: it needs

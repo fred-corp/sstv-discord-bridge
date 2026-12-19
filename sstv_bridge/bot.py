@@ -22,6 +22,12 @@ log = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 
+EMOJI_QUEUED = "\U0001F552"
+EMOJI_TRANSMITTING = "\u23F3"
+EMOJI_OK = "\u2705"
+EMOJI_REJECTED = "\u274C"
+EMOJI_ERROR = "\u26A0\uFE0F"
+
 
 def normalize_channel_name(name: str) -> str:
     return name.strip().lower().replace(" ", "-").replace("_", "-")
@@ -146,21 +152,17 @@ class BridgeBot(discord.Client):
             img.load()
         except Exception as exc:
             log.warning("could not read attachment %s: %s", att.filename, exc)
-            await self._react(message, "\u26a0\ufe0f")
+            await self._react(message, EMOJI_ERROR)
             return
         label = f"{message.author.display_name}: {att.filename}"
         meta = {"channel_id": message.channel.id, "message_id": message.id}
         accepted = self.worker.request_tx(img, label=label, meta=meta)
-        log.info(
-            "TX request %s: %s",
-            label,
-            "queued" if accepted else f"rejected (radio state={self.worker.state.value})",
-        )
+        log.info("TX request %s: %s", label, "queued" if accepted else "rejected (queue full)")
         if not accepted:
-            await self._react(message, "\u274c")
-            await self._reply(message, "receiver is busy receiving - try again in a moment.")
+            await self._react(message, EMOJI_REJECTED)
+            await self._reply(message, "transmit queue is full - try again later.")
             return
-        await self._react(message, "\u23f3")
+        await self._react(message, EMOJI_QUEUED)
 
     def _on_worker_event(self, event: dict):
         loop = getattr(self, "loop", None)
@@ -183,8 +185,33 @@ class BridgeBot(discord.Client):
         etype = event.get("type")
         if etype == "rx_image":
             await self._post_rx_image(event)
+        elif etype == "tx_started":
+            await self._handle_tx_started(event)
         elif etype == "tx_result":
             await self._handle_tx_result(event)
+
+    async def _fetch_message(self, meta: dict):
+        channel_id = (meta or {}).get("channel_id")
+        if not channel_id:
+            return None
+        ch = self.get_channel(channel_id)
+        if ch is None:
+            return None
+        try:
+            return await ch.fetch_message(meta["message_id"])
+        except Exception:
+            return None
+
+    async def _handle_tx_started(self, event: dict):
+        msg = await self._fetch_message(event.get("meta"))
+        if msg is None:
+            return
+        log.info("transmission started for message %s (%s)", msg.id, event.get("label", ""))
+        try:
+            await msg.remove_reaction(EMOJI_QUEUED, self.user)
+        except Exception:
+            pass
+        await self._react(msg, EMOJI_TRANSMITTING)
 
     async def _post_rx_image(self, event: dict):
         if self.rx_channel is None:
@@ -208,28 +235,17 @@ class BridgeBot(discord.Client):
             )
 
     async def _handle_tx_result(self, event: dict):
-        meta = event.get("meta") or {}
-        channel_id = meta.get("channel_id")
-        if not channel_id:
+        msg = await self._fetch_message(event.get("meta"))
+        if msg is None:
             return
-        ch = self.get_channel(channel_id)
-        if ch is None:
-            return
-        try:
-            msg = await ch.fetch_message(meta["message_id"])
-        except Exception:
-            return
-        try:
-            await msg.remove_reaction("\u23f3", self.user)
-        except Exception:
-            pass
-        status = event.get("status")
-        if status == "ok":
-            await self._react(msg, "\u2705")
-        elif status == "busy":
-            await self._react(msg, "\u274c")
-            await self._reply(msg, "skipped: the receiver became busy before transmission.")
+        for emoji in (EMOJI_QUEUED, EMOJI_TRANSMITTING):
+            try:
+                await msg.remove_reaction(emoji, self.user)
+            except Exception:
+                pass
+        if event.get("status") == "ok":
+            await self._react(msg, EMOJI_OK)
         else:
-            await self._react(msg, "\u26a0\ufe0f")
+            await self._react(msg, EMOJI_ERROR)
             error = (event.get("error") or "unknown error")[:1500]
             await self._reply(msg, f"transmission failed: {error}")
