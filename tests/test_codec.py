@@ -1,3 +1,6 @@
+import io
+import wave
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -5,10 +8,14 @@ from PIL import Image
 from sstv_bridge.codec import (
     available_modes,
     decode_audio,
+    decode_with_fallback,
     encode_image,
     fit_image,
     get_mode,
     mode_display_name,
+    prepare_audio,
+    spectral_peaks,
+    to_wav_bytes,
 )
 from sstv_bridge.selftest import make_test_image
 
@@ -73,3 +80,67 @@ def test_decode_float_input_clipped():
     loud = np.clip(audio * 4.0, -5.0, 5.0)  # beyond [-1, 1]; decode_audio must clip
     images = decode_audio(loud, 44100)
     assert len(images) == 1
+
+
+def test_prepare_audio_scales_hot_signal_without_clipping():
+    hot = np.linspace(-5.0, 5.0, 1000, dtype=np.float32)
+    out = prepare_audio(hot)
+    assert float(np.max(np.abs(out))) == pytest.approx(0.95)
+    assert out[0] == pytest.approx(-0.95)  # shape preserved, not clipped flat
+    quiet = np.linspace(-0.1, 0.1, 1000, dtype=np.float32)
+    assert np.array_equal(prepare_audio(quiet), quiet)
+
+
+def test_decode_with_fallback_auto_detects_valid_recording():
+    mode = get_mode("SCOTTIE_2")
+    img = make_test_image(mode)
+    audio = encode_image(img, "SCOTTIE_2", 44100).astype(np.float32) / 32768.0
+    images, used_mode, guessed = decode_with_fallback(audio, 44100, preferred_mode="SCOTTIE_2")
+    assert len(images) == 1
+    assert used_mode == "Scottie 2"
+    assert guessed is False
+
+
+def test_decode_with_fallback_recovers_missing_header():
+    mode = get_mode("SCOTTIE_2")
+    img = make_test_image(mode)
+    audio = encode_image(img, "SCOTTIE_2", 44100).astype(np.float32) / 32768.0
+    cut = audio[int(1.5 * 44100) :]  # VIS header gone
+    assert decode_audio(cut, 44100) == []  # auto-detect alone fails
+    images, used_mode, guessed = decode_with_fallback(cut, 44100, preferred_mode="SCOTTIE_2")
+    assert len(images) == 1
+    assert guessed is True
+    arr = np.asarray(images[0].convert("RGB"), dtype=np.int16)
+    ref = np.asarray(fit_image(img, mode.image_width, mode.image_height), dtype=np.int16)
+    assert np.abs(arr - ref).mean() < 20.0
+
+
+def test_decode_with_fallback_force_mode():
+    mode = get_mode("SCOTTIE_2")
+    img = make_test_image(mode)
+    audio = encode_image(img, "SCOTTIE_2", 44100).astype(np.float32) / 32768.0
+    images, used_mode, guessed = decode_with_fallback(audio, 44100, force_mode="SCOTTIE_2")
+    assert len(images) == 1
+    assert guessed is False
+    images, _, _ = decode_with_fallback(audio, 44100, force_mode="MARTIN_1")
+    assert images == []  # wrong forced mode finds nothing on a valid recording
+
+
+def test_spectral_peaks_finds_tone():
+    rate = 44100
+    t = np.arange(rate) / rate
+    tone = (0.5 * np.sin(2 * np.pi * 1900 * t)).astype(np.float32)
+    peaks = spectral_peaks(tone, rate)
+    assert peaks
+    assert any(abs(f - 1900) < 20 for f, _ in peaks)
+
+
+def test_to_wav_bytes_roundtrip():
+    rate = 44100
+    t = np.arange(rate) / rate
+    tone = (0.5 * np.sin(2 * np.pi * 1900 * t)).astype(np.float32)
+    data = to_wav_bytes(tone, rate)
+    with wave.open(io.BytesIO(data)) as w:
+        assert w.getnchannels() == 1
+        assert w.getframerate() == rate
+        assert w.getnframes() == len(tone)

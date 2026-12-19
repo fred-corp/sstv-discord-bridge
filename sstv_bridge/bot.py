@@ -184,9 +184,12 @@ class BridgeBot(discord.Client):
     async def _post_rx_image(self, event: dict):
         if self.rx_channel is None:
             return
-        mode = event.get("mode", "unknown")
-        complete = event.get("complete", True)
-        content = f"\U0001f4e5 SSTV image received ({mode}{'' if complete else ', partial'})"
+        labels = [event.get("mode", "unknown")]
+        if not event.get("complete", True):
+            labels.append("partial")
+        if event.get("guessed", False):
+            labels.append("mode guessed, VIS header not detected")
+        content = f"\U0001f4e5 SSTV image received ({', '.join(labels)})"
         await self.rx_channel.send(
             content=content,
             file=discord.File(io.BytesIO(event["png"]), filename="sstv-rx.png"),

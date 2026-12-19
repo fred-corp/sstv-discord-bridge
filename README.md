@@ -35,7 +35,11 @@ Discord #SSTV RX ◀─PNG── bot ◀── rx_image event ◀── sstv.dec
   audio rate → FM discriminator or FFT sideband selection → band-pass to the
   SSTV tone range → squelch gate (RMS in the 1000-2500 Hz SSTV band, with
   attack/hang debounce and a pre-buffer so the VIS header is never clipped) →
-  `sstv.decode()` (automatic VIS mode detection) → PNG posted to Discord.
+  `sstv.decode()` with **automatic mode detection from the VIS header** (all 18
+  supported modes: Scottie 1/2/DX, Martin 1/2, Robot 36/72, Wraase, Pasokon,
+  PD 50-290). If auto-detection finds no header, each mode is retried forced
+  (fallback images are labeled "mode guessed" in Discord). `SSTV_MODE` only
+  chooses what you **transmit**; `RX_MODE` can force a single receive mode.
 - **Mutual exclusion:** TX requests are rejected while `RECEIVING` (squelch open
   or decoding); while `TRANSMITTING` no reception happens, so received images
   can only be posted when not transmitting. Images posted during a transmission
@@ -101,7 +105,9 @@ All settings are environment variables (loaded from `.env`). See
 | `HACKRF_TX_GAIN_DB` | `20` | TX VGA gain 0-47 dB (start low!) |
 | `HACKRF_RX_LNA_DB` / `HACKRF_RX_VGA_DB` | `16` / `20` | RX gains |
 | `FM_DEVIATION_HZ` | `5000` | NFM deviation used for modulation/demod normalization |
-| `SSTV_MODE` | `SCOTTIE_2` | Any mode from the `sstv` package (`SCOTTIE_1/2/DX`, `MARTIN_1/2`, `ROBOT_36/72`, `PD_*`, ...) |
+| `SSTV_MODE` | `SCOTTIE_2` | Mode used when **transmitting** (RX auto-detects) |
+| `RX_MODE` | `auto` | `auto` = VIS auto-detect + fallback through all 18 modes; or force one mode |
+| `SAVE_CAPTURES` / `CAPTURE_DIR` | `false` / `captures` | Save every received transmission as WAV for diagnostics |
 | `SQUELCH_THRESHOLD` | `0.05` | RMS threshold in the 1000-2500 Hz band that opens the squelch |
 | `MIN_CAPTURE_S` / `MAX_CAPTURE_S` | `3` / `150` | Capture length bounds before decoding |
 
@@ -161,7 +167,17 @@ Other common issues:
 - **TX failed** — the bot replies with the `hackrf_transfer` error output.
 - **Decoded images look wrong** — check `MODULATION` matches what stations
   around you use (NFM on VHF/UHF, USB/LSB on HF) and that `HACKRF_FREQUENCY_HZ`
-  is the dial frequency (for SSB, the suppressed-carrier frequency).
+  is the dial frequency (for SSB, the suppressed-carrier frequency; SSB is
+  sensitive to frequency offset, NFM is not).
+- **`no SSTV image found in capture`** — a signal was received but not decoded.
+  The log now prints the capture peak/RMS and the **strongest tones** in it:
+  SSTV uses 1200/1500/1900/2300 Hz, so if the peaks sit elsewhere, the
+  modulation or frequency does not match the sender. Also watch for
+  `IQ clipping` warnings (lower `HACKRF_RX_LNA_DB`/`HACKRF_RX_VGA_DB`). Set
+  `SAVE_CAPTURES=true` to write every capture to `CAPTURE_DIR` as a WAV you can
+  inspect (e.g. with QSSTV) or share for debugging. The decoder also retries
+  every mode forced when the VIS header is missed — check for
+  `decoded with forced mode` in the log.
 
 ## Project layout
 

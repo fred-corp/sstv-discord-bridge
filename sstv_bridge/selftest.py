@@ -11,7 +11,14 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .codec import decode_audio, encode_image, fit_image, get_mode, mode_display_name
+from .codec import (
+    decode_audio,
+    encode_image,
+    fit_image,
+    get_mode,
+    mode_display_name,
+    prepare_audio,
+)
 from .dsp import RxChain, modulate_baseband, tx_int8_chunks
 
 log = logging.getLogger(__name__)
@@ -57,7 +64,7 @@ def run_loopback(cfg, image: Image.Image, modulation: str, pad_s: float = 1.0) -
         out_audio.append(a)
         rms_values.append(rms)
     full = np.concatenate(out_audio) if out_audio else np.zeros(0, dtype=np.float32)
-    images = decode_audio(np.clip(full, -1.0, 1.0), cfg.audio_rate)
+    images = decode_audio(prepare_audio(full), cfg.audio_rate)
     elapsed = time.monotonic() - t0
 
     fitted = fit_image(image, mode.image_width, mode.image_height)

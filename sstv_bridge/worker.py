@@ -10,15 +10,25 @@ from __future__ import annotations
 
 import collections
 import logging
+import os
 import queue
 import threading
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
 from PIL import Image
 
-from .codec import decode_audio, encode_image, mode_display_name, to_png_bytes
+from .codec import (
+    decode_with_fallback,
+    encode_image,
+    mode_display_name,
+    prepare_audio,
+    spectral_peaks,
+    to_png_bytes,
+    to_wav_bytes,
+)
 from .dsp import RxChain, modulate_baseband, tx_int8_chunks
 
 log = logging.getLogger(__name__)
@@ -56,6 +66,7 @@ class RadioWorker(threading.Thread):
         self._prebuffer: collections.deque[np.ndarray] = collections.deque(
             maxlen=cfg.prebuffer_chunks
         )
+        self._last_clip_warn = 0.0
 
     @property
     def state(self) -> RadioState:
@@ -130,6 +141,7 @@ class RadioWorker(threading.Thread):
                 failures = 0
                 if raw is None:
                     continue
+                self._warn_iq_clipping(raw)
                 audio, rms = self._chain.process(raw)
                 self._handle_audio(audio, rms)
         finally:
@@ -150,6 +162,22 @@ class RadioWorker(threading.Thread):
         self._capture_n = 0
         self._prebuffer.clear()
         self._set_state(RadioState.LISTENING)
+
+    def _warn_iq_clipping(self, raw: bytes):
+        now = time.monotonic()
+        if now - self._last_clip_warn < 30.0:
+            return
+        a = np.frombuffer(raw, dtype=np.int8)
+        if a.size == 0:
+            return
+        frac = float(np.count_nonzero((a >= 127) | (a <= -128))) / a.size
+        if frac > 0.01:
+            self._last_clip_warn = now
+            log.warning(
+                "IQ clipping: %.1f%% of samples at full scale - lower "
+                "HACKRF_RX_LNA_DB / HACKRF_RX_VGA_DB",
+                frac * 100.0,
+            )
 
     def _handle_audio(self, audio: np.ndarray, rms: float):
         cfg = self.cfg
@@ -200,12 +228,38 @@ class RadioWorker(threading.Thread):
             log.info("signal too short (%.2f s) - ignoring", duration)
             self._set_state(RadioState.LISTENING)
             return
+        peak = float(np.max(np.abs(audio))) if audio.size else 0.0
+        rms = float(np.sqrt(np.mean(audio**2))) if audio.size else 0.0
+        log.info("capture: %.1f s, peak=%.3f, rms=%.3f", duration, peak, rms)
+        audio = prepare_audio(audio)
+        if cfg.save_captures:
+            try:
+                os.makedirs(cfg.capture_dir, exist_ok=True)
+                path = os.path.join(
+                    cfg.capture_dir, time.strftime("capture_%Y%m%d_%H%M%S") + ".wav"
+                )
+                with open(path, "wb") as fh:
+                    fh.write(to_wav_bytes(audio, cfg.audio_rate))
+                log.info("saved capture to %s", path)
+            except OSError as exc:
+                log.warning("could not save capture: %s", exc)
+        peaks = spectral_peaks(audio, cfg.audio_rate)
+        if peaks:
+            log.info(
+                "strongest tones in capture: %s",
+                ", ".join(f"{f} Hz" for f, _ in peaks),
+            )
         log.info("decoding %.1f s of captured audio", duration)
         try:
-            images = decode_audio(np.clip(audio, -1.0, 1.0), cfg.audio_rate)
+            images, used_mode, guessed = decode_with_fallback(
+                audio,
+                cfg.audio_rate,
+                preferred_mode=cfg.sstv_mode,
+                force_mode=None if cfg.rx_mode == "AUTO" else cfg.rx_mode,
+            )
         except Exception as exc:
             log.error("SSTV decode failed: %s", exc)
-            images = []
+            images, used_mode, guessed = [], None, False
         for img in images:
             info = img.info or {}
             mode = info.get("sstv_mode")
@@ -220,8 +274,9 @@ class RadioWorker(threading.Thread):
                 {
                     "type": "rx_image",
                     "png": to_png_bytes(img),
-                    "mode": mode_display_name(mode),
+                    "mode": mode_display_name(mode) or used_mode or "unknown",
                     "complete": complete,
+                    "guessed": guessed,
                 }
             )
         if not images:

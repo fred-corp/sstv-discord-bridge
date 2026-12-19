@@ -54,6 +54,9 @@ class Config:
     rx_amp: bool = False
     fm_deviation_hz: float = 5000.0
     sstv_mode: str = "SCOTTIE_2"
+    rx_mode: str = "auto"
+    save_captures: bool = False
+    capture_dir: str = "captures"
     squelch_threshold: float = 0.05
     squelch_attack_chunks: int = 2
     squelch_hang_chunks: int = 4
@@ -68,6 +71,7 @@ class Config:
     max_capture_samples: int = field(init=False)
 
     def __post_init__(self):
+        self.rx_mode = self.rx_mode.strip().upper()
         self.decim = self.hackrf_rate // self.audio_rate
         grid = max(self.decim, 1)
         self.chunk_iq = (int(self.hackrf_rate * self.chunk_s) // grid) * grid
@@ -93,6 +97,9 @@ class Config:
             rx_amp=_bool(env, "HACKRF_RX_AMP", False),
             fm_deviation_hz=_float(env, "FM_DEVIATION_HZ", 5000.0),
             sstv_mode=env.get("SSTV_MODE", "SCOTTIE_2").strip().upper(),
+            rx_mode=env.get("RX_MODE", "auto"),
+            save_captures=_bool(env, "SAVE_CAPTURES", False),
+            capture_dir=env.get("CAPTURE_DIR", "captures"),
             squelch_threshold=_float(env, "SQUELCH_THRESHOLD", 0.05),
             squelch_attack_chunks=_int(env, "SQUELCH_ATTACK_CHUNKS", 2),
             squelch_hang_chunks=_int(env, "SQUELCH_HANG_CHUNKS", 4),
@@ -141,5 +148,10 @@ class Config:
             get_mode(self.sstv_mode)
         except ValueError as exc:
             errors.append(str(exc))
+        if self.rx_mode != "AUTO":
+            try:
+                get_mode(self.rx_mode)
+            except ValueError as exc:
+                errors.append(f"RX_MODE: {exc}")
         if errors:
             raise ValueError("invalid configuration:\n - " + "\n - ".join(errors))
